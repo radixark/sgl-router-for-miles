@@ -76,6 +76,93 @@ impl PDRequestContext<'_> {
     }
 }
 
+/// SGLang's `zstd` routed-experts payload (`routed_experts_codec`): a 16-byte
+/// little-endian header `<4sB3sIHH>` (magic, version, numpy dtype string,
+/// num_tokens, num_layers, topk), then one zstd frame of the rows laid out
+/// `[num_layers, num_tokens, topk]`.
+const ZSTD_ROUTED_EXPERTS_MAGIC: &[u8] = b"SGRE";
+const ZSTD_ROUTED_EXPERTS_VERSION: u8 = 1;
+const ZSTD_ROUTED_EXPERTS_HEADER_LEN: usize = 16;
+
+struct ZstdRoutedExperts<'a> {
+    header: &'a [u8],
+    num_tokens: usize,
+    num_layers: usize,
+    row_bytes: usize,
+    /// Layer-major rows.
+    rows: Vec<u8>,
+}
+
+fn decode_zstd_routed_experts(payload: &[u8]) -> Result<ZstdRoutedExperts<'_>, String> {
+    let header = payload
+        .get(..ZSTD_ROUTED_EXPERTS_HEADER_LEN)
+        .ok_or("payload has no header")?;
+    if &header[..4] != ZSTD_ROUTED_EXPERTS_MAGIC || header[4] != ZSTD_ROUTED_EXPERTS_VERSION {
+        return Err(format!("not a v{ZSTD_ROUTED_EXPERTS_VERSION} SGRE payload"));
+    }
+    let itemsize = match &header[5..8] {
+        b"|u1" => 1,
+        b"<i2" => 2,
+        b"<i4" => 4,
+        dtype => return Err(format!("unsupported dtype {dtype:?}")),
+    };
+    let le_u16 = |at: usize| u16::from_le_bytes([header[at], header[at + 1]]) as usize;
+    let num_tokens = u32::from_le_bytes([header[8], header[9], header[10], header[11]]) as usize;
+    let num_layers = le_u16(12);
+    let row_bytes = le_u16(14) * itemsize;
+    let nbytes = num_tokens * num_layers * row_bytes;
+    let rows = zstd::bulk::decompress(&payload[ZSTD_ROUTED_EXPERTS_HEADER_LEN..], nbytes)
+        .map_err(|error| format!("corrupt zstd frame: {error}"))?;
+    if rows.len() != nbytes {
+        return Err(format!(
+            "frame holds {} bytes, header promises {nbytes}",
+            rows.len()
+        ));
+    }
+    Ok(ZstdRoutedExperts {
+        header,
+        num_tokens,
+        num_layers,
+        row_bytes,
+        rows,
+    })
+}
+
+/// The prompt's rows from prefill, the rest from decode, whose payload spans the
+/// whole sequence. The rows are layer-major, so the merge goes layer by layer.
+fn merge_zstd_routed_experts(prefill: &[u8], decode: &[u8]) -> Result<Vec<u8>, String> {
+    let prefill = decode_zstd_routed_experts(prefill)?;
+    let decode = decode_zstd_routed_experts(decode)?;
+    if prefill.header[5..8] != decode.header[5..8]
+        || prefill.num_layers != decode.num_layers
+        || prefill.row_bytes != decode.row_bytes
+    {
+        return Err("prefill and decode rows differ in dtype, layers or topk".to_string());
+    }
+    let row_bytes = prefill.row_bytes;
+    let num_tokens = prefill.num_tokens.max(decode.num_tokens);
+    let mut rows = Vec::with_capacity(num_tokens * prefill.num_layers * row_bytes);
+    for layer in 0..prefill.num_layers {
+        let start = layer * prefill.num_tokens * row_bytes;
+        rows.extend_from_slice(&prefill.rows[start..start + prefill.num_tokens * row_bytes]);
+        if decode.num_tokens > prefill.num_tokens {
+            let start = layer * decode.num_tokens * row_bytes;
+            rows.extend_from_slice(
+                &decode.rows
+                    [start + prefill.num_tokens * row_bytes..start + decode.num_tokens * row_bytes],
+            );
+        }
+    }
+    let num_tokens = u32::try_from(num_tokens).map_err(|_| "too many rows".to_string())?;
+    let frame = zstd::bulk::compress(&rows, 1).map_err(|error| error.to_string())?;
+    let mut merged = Vec::with_capacity(ZSTD_ROUTED_EXPERTS_HEADER_LEN + frame.len());
+    merged.extend_from_slice(&prefill.header[..8]);
+    merged.extend_from_slice(&num_tokens.to_le_bytes());
+    merged.extend_from_slice(&prefill.header[12..]);
+    merged.extend_from_slice(&frame);
+    Ok(merged)
+}
+
 fn format_error_chain(error: &(dyn StdError + 'static)) -> String {
     let mut messages = vec![error.to_string()];
     let mut source = error.source();
@@ -1223,8 +1310,7 @@ impl PDRouter {
             return false;
         };
 
-        let Some(decode_routed_experts) =
-            decode_json.get("routed_experts").and_then(Value::as_str)
+        let Some(decode_routed_experts) = decode_json.get("routed_experts").and_then(Value::as_str)
         else {
             // Prefill may generate the final token, leaving decode with no
             // forward pass and no expert rows to contribute.
@@ -1254,10 +1340,22 @@ impl PDRouter {
             }
         };
 
-        let suffix = decode_bytes.get(prefill_bytes.len()..).unwrap_or_default();
-        let mut merged = Vec::with_capacity(prefill_bytes.len() + suffix.len());
-        merged.extend_from_slice(&prefill_bytes);
-        merged.extend_from_slice(suffix);
+        let merged = if prefill_bytes.starts_with(ZSTD_ROUTED_EXPERTS_MAGIC) {
+            // A compressed payload has no fixed-width rows to splice by bytes.
+            match merge_zstd_routed_experts(&prefill_bytes, &decode_bytes) {
+                Ok(merged) => merged,
+                Err(error) => {
+                    warn!("Failed to merge zstd routed_experts: {}", error);
+                    return false;
+                }
+            }
+        } else {
+            let suffix = decode_bytes.get(prefill_bytes.len()..).unwrap_or_default();
+            let mut merged = Vec::with_capacity(prefill_bytes.len() + suffix.len());
+            merged.extend_from_slice(&prefill_bytes);
+            merged.extend_from_slice(suffix);
+            merged
+        };
 
         if let Some(obj) = decode_json.as_object_mut() {
             obj.insert(
@@ -1288,10 +1386,9 @@ impl PDRouter {
                 Self::merge_routed_experts_in_json(prefill_meta, decode_meta);
             }
 
-            if let (Some(prefill_sglext), Some(decode_sglext)) = (
-                prefill_json.get("sglext"),
-                decode_json.get_mut("sglext"),
-            ) {
+            if let (Some(prefill_sglext), Some(decode_sglext)) =
+                (prefill_json.get("sglext"), decode_json.get_mut("sglext"))
+            {
                 Self::merge_routed_experts_in_json(prefill_sglext, decode_sglext);
             }
         }
@@ -1685,7 +1782,10 @@ mod tests {
         let mut buffer = [0_u8; 4096];
         loop {
             let bytes_read = stream.read(&mut buffer).await.unwrap();
-            assert!(bytes_read > 0, "client closed before sending request headers");
+            assert!(
+                bytes_read > 0,
+                "client closed before sending request headers"
+            );
             request.extend_from_slice(&buffer[..bytes_read]);
             if request.windows(4).any(|window| window == b"\r\n\r\n") {
                 return;
@@ -1951,5 +2051,75 @@ mod tests {
         // Guards dropped when response dropped
         assert_eq!(prefill_ref.load(), 0);
         assert_eq!(decode_ref.load(), 0);
+    }
+
+    // Payloads from sglang's RoutedExpertsEncoder, and its merge_routed_experts of
+    // each prefill/decode pair: 6 prompt rows, 10 decode rows, 3 layers, topk 2.
+    const GOLDEN_U8_PREFILL: &str =
+        "U0dSRQF8dTEGAAAAAwACACi1L/0gJCEBAD1dSmMtPEJ1ESZRfjA4WW4EfjE5GzkyPwBDQEErNWptByMeew==";
+    const GOLDEN_U8_DECODE: &str = "U0dSRQF8dTEKAAAAAwACACi1L/0gPOEBAFZhAGg8PTZnBioqOT1gNm8zbVB7DVcLKBBXOURBV118SWAEGV9yMngOfh8+BBwbSR0oEVEROwkQK2VPeg==";
+    const GOLDEN_U8_MERGED: &str = "U0dSRQF8dTEKAAAAAwACACi1L/0gPOEBAD1dSmMtPEJ1ESZRfj1gNm8zbVB7MDhZbgR+MTkbOTI/SWAEGV9yMngAQ0BBKzVqbQcjHnsROwkQK2VPeg==";
+    const GOLDEN_I16_PREFILL: &str = "U0dSRQE8aTIGAAAAAwACACi1L/0gSEECAF0AQwGxALkA4gBSAdoANAHyAPMALgA7AUoA7gARACYAQAA3AQMBZAGgAFQBXgB4AC0APAB+ALIAXQCtALEA4wBeAC4BbAF8AQ==";
+    const GOLDEN_I16_DECODE: &str = "U0dSRQE8aTIKAAAAAwACACi1L/0geE0DAIJHGSOAz7AGM0CBgBrYEEigW9Mke+xx3VfpFK9FUbZLj6XJU8qXKVdIusABQt5dtaCDqZGrmFtFVkbQ7GliqeewraGZj4SqnTuU3LVziNhRy2lux7mLKjpDwU027nJa0805ZisXPykBAA==";
+    const GOLDEN_I16_MERGED: &str = "U0dSRQE8aTIKAAAAAwACACi1L/0geD0DAILHGCKQL6wBk4tGYt/bpQam6+Tixil+HtB58ayHo2BMitsB+ikFGxw9GKDEF9jmfJnpXPkk2SzZ8eHCkwqfnxO+BJlRo7uiaMuBG0JEWJDl5I2YPS/K0AcJO2S6bM0wNUWVJt8RWwA=";
+    // 4 decode rows (fewer than the prompt), and 10 decode rows of 2 layers.
+    const GOLDEN_U8_DECODE_SHORT: &str =
+        "U0dSRQF8dTEEAAAAAwACACi1L/0gGMEAABRoU1gBRl9jJjoYaDV4GGQwQApeFDEYcQ==";
+    const GOLDEN_U8_OTHER_LAYERS: &str =
+        "U0dSRQF8dTEKAAAAAgACACi1L/0gKEEBADN0AzkAUWRyAX5GVBdJGm1cdTxZMDUITBovO0USeF5jMGNOWzJQJHc=";
+
+    fn merged_routed_experts(prefill: &str, decode: &str) -> Option<String> {
+        let mut decode_json = json!({ "routed_experts": decode });
+        PDRouter::merge_routed_experts_in_json(
+            &json!({ "routed_experts": prefill }),
+            &mut decode_json,
+        )
+        .then(|| decode_json["routed_experts"].as_str().unwrap().to_string())
+    }
+
+    /// Header and layer-major rows; compressed frames may differ between encoders.
+    fn decoded(payload: &str) -> (Vec<u8>, Vec<u8>) {
+        let bytes = BASE64_STANDARD.decode(payload).unwrap();
+        let payload = decode_zstd_routed_experts(&bytes).unwrap();
+        (payload.header.to_vec(), payload.rows)
+    }
+
+    #[test]
+    fn test_zstd_routed_experts_merge_by_rows_like_sglang() {
+        for (prefill, decode, expected) in [
+            (GOLDEN_U8_PREFILL, GOLDEN_U8_DECODE, GOLDEN_U8_MERGED),
+            (GOLDEN_I16_PREFILL, GOLDEN_I16_DECODE, GOLDEN_I16_MERGED),
+        ] {
+            let merged = merged_routed_experts(prefill, decode).unwrap();
+            assert_eq!(decoded(&merged), decoded(expected));
+        }
+    }
+
+    #[test]
+    fn test_zstd_routed_experts_short_decode_keeps_prefill_rows() {
+        let merged = merged_routed_experts(GOLDEN_U8_PREFILL, GOLDEN_U8_DECODE_SHORT).unwrap();
+        assert_eq!(decoded(&merged), decoded(GOLDEN_U8_PREFILL));
+    }
+
+    #[test]
+    fn test_zstd_routed_experts_rejects_mismatched_rows_and_trailing_bytes() {
+        assert!(merged_routed_experts(GOLDEN_U8_PREFILL, GOLDEN_U8_OTHER_LAYERS).is_none());
+        let mut bytes = BASE64_STANDARD.decode(GOLDEN_U8_DECODE).unwrap();
+        bytes.extend_from_slice(b"trailing");
+        assert!(decode_zstd_routed_experts(&bytes).is_err());
+    }
+
+    #[test]
+    fn test_int32_routed_experts_still_splice_by_bytes() {
+        let prefill: Vec<u8> = (0..12i32).flat_map(i32::to_le_bytes).collect();
+        let decode: Vec<u8> = (0..20i32).flat_map(|_| (-7i32).to_le_bytes()).collect();
+        let merged = merged_routed_experts(
+            &BASE64_STANDARD.encode(&prefill),
+            &BASE64_STANDARD.encode(&decode),
+        )
+        .unwrap();
+        let mut expected = prefill.clone();
+        expected.extend_from_slice(&decode[prefill.len()..]);
+        assert_eq!(BASE64_STANDARD.decode(merged).unwrap(), expected);
     }
 }
