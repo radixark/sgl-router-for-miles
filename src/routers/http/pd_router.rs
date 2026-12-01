@@ -1345,7 +1345,12 @@ impl PDRouter {
             match merge_zstd_routed_experts(&prefill_bytes, &decode_bytes) {
                 Ok(merged) => merged,
                 Err(error) => {
-                    warn!("Failed to merge zstd routed_experts: {}", error);
+                    // The decode payload's prompt rows are not this request's routing:
+                    // drop it so R3 fails at the consumer instead of replaying them.
+                    error!("Failed to merge zstd routed_experts: {}", error);
+                    if let Some(obj) = decode_json.as_object_mut() {
+                        obj.remove("routed_experts");
+                    }
                     return false;
                 }
             }
@@ -2068,13 +2073,16 @@ mod tests {
     const GOLDEN_U8_OTHER_LAYERS: &str =
         "U0dSRQF8dTEKAAAAAgACACi1L/0gKEEBADN0AzkAUWRyAX5GVBdJGm1cdTxZMDUITBovO0USeF5jMGNOWzJQJHc=";
 
+    /// The decode response's `routed_experts` after the merge, None once dropped.
     fn merged_routed_experts(prefill: &str, decode: &str) -> Option<String> {
         let mut decode_json = json!({ "routed_experts": decode });
         PDRouter::merge_routed_experts_in_json(
             &json!({ "routed_experts": prefill }),
             &mut decode_json,
-        )
-        .then(|| decode_json["routed_experts"].as_str().unwrap().to_string())
+        );
+        decode_json
+            .get("routed_experts")
+            .map(|payload| payload.as_str().unwrap().to_string())
     }
 
     /// Header and layer-major rows; compressed frames may differ between encoders.
@@ -2102,8 +2110,10 @@ mod tests {
     }
 
     #[test]
-    fn test_zstd_routed_experts_rejects_mismatched_rows_and_trailing_bytes() {
+    fn test_zstd_routed_experts_drops_payloads_it_cannot_merge() {
         assert!(merged_routed_experts(GOLDEN_U8_PREFILL, GOLDEN_U8_OTHER_LAYERS).is_none());
+        let int32_decode = BASE64_STANDARD.encode([0u8; 48]);
+        assert!(merged_routed_experts(GOLDEN_U8_PREFILL, &int32_decode).is_none());
         let mut bytes = BASE64_STANDARD.decode(GOLDEN_U8_DECODE).unwrap();
         bytes.extend_from_slice(b"trailing");
         assert!(decode_zstd_routed_experts(&bytes).is_err());
