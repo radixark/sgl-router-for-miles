@@ -2058,8 +2058,8 @@ mod tests {
         assert_eq!(decode_ref.load(), 0);
     }
 
-    // Payloads from sglang's RoutedExpertsEncoder, and its merge_routed_experts of
-    // each prefill/decode pair: 6 prompt rows, 10 decode rows, 3 layers, topk 2.
+    // Payloads from sglang's RoutedExpertsEncoder; each MERGED encodes its pair's
+    // prefill[0:P] ‖ decode[P:D] rows: 6 prompt rows, 10 decode rows, 3 layers, topk 2.
     const GOLDEN_U8_PREFILL: &str =
         "U0dSRQF8dTEGAAAAAwACACi1L/0gJCEBAD1dSmMtPEJ1ESZRfjA4WW4EfjE5GzkyPwBDQEErNWptByMeew==";
     const GOLDEN_U8_DECODE: &str = "U0dSRQF8dTEKAAAAAwACACi1L/0gPOEBAFZhAGg8PTZnBioqOT1gNm8zbVB7DVcLKBBXOURBV118SWAEGV9yMngOfh8+BBwbSR0oEVEROwkQK2VPeg==";
