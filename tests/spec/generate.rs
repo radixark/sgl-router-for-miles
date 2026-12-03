@@ -17,6 +17,7 @@ fn test_generate_extension_fields_roundtrip() {
         "replay_layer_splits": [12, 24],
         "routed_experts_start_len": 10,
         "routed_experts_session_key": "session-abc",
+        "routed_experts_input": [{"rows": "cGF5bG9hZA==", "start": 0, "end": 3}],
         "return_prompt_token_ids": true,
         "mm_token_expansion_start_len": 122,
         "require_reasoning": true,
@@ -71,6 +72,7 @@ fn test_generate_extension_fields_roundtrip() {
     assert_eq!(serialized["replay_layer_splits"], json!([12, 24]));
     assert_eq!(serialized["routed_experts_start_len"], 10);
     assert_eq!(serialized["routed_experts_session_key"], "session-abc");
+    assert_eq!(serialized["routed_experts_input"][0]["end"], 3);
     assert_eq!(serialized["return_prompt_token_ids"], true);
     assert_eq!(serialized["mm_token_expansion_start_len"], 122);
     assert_eq!(serialized["require_reasoning"], true);
@@ -101,6 +103,7 @@ fn test_generate_extension_fields_defaults() {
     assert!(req.replay_layer_splits.is_none());
     assert_eq!(req.routed_experts_start_len, 0);
     assert!(req.routed_experts_session_key.is_none());
+    assert!(req.routed_experts_input.is_none());
     assert!(!req.return_prompt_token_ids);
     assert!(req.mm_token_expansion_start_len.is_none());
     assert!(!req.require_reasoning);
@@ -139,6 +142,7 @@ fn test_generate_optional_fields_omitted_when_none() {
         "replay_layer_splits",
         "mm_token_expansion_start_len",
         "routed_experts_session_key",
+        "routed_experts_input",
     ];
     for field in omitted {
         assert!(

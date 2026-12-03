@@ -136,6 +136,10 @@ pub struct GenerateRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub routed_experts_session_key: Option<String>,
 
+    /// Rows the engine takes where it no longer holds the session's
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub routed_experts_input: Option<Vec<Value>>,
+
     /// Return indexer topk indices (DSA/NSA models)
     #[serde(default)]
     pub return_indexer_topk: bool,

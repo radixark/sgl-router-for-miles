@@ -404,6 +404,10 @@ pub struct ChatCompletionRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub routed_experts_session_key: Option<String>,
 
+    /// Rows the engine takes where it no longer holds the session's (SGLang extension)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub routed_experts_input: Option<Vec<Value>>,
+
     /// Return cached token details in response (SGLang extension)
     #[serde(default)]
     pub return_cached_tokens_details: bool,

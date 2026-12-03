@@ -32,6 +32,7 @@ const SGLANG_FIELDS: &[&str] = &[
     "return_routed_experts",
     "routed_experts_start_len",
     "routed_experts_session_key",
+    "routed_experts_input",
     "return_cached_tokens_details",
     "return_prompt_token_ids",
     "mm_token_expansion_start_len",

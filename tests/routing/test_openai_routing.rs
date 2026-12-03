@@ -628,6 +628,7 @@ async fn test_unsupported_endpoints() {
         return_indexer_topk: false,
         routed_experts_start_len: 0,
         routed_experts_session_key: None,
+        routed_experts_input: None,
         return_prompt_token_ids: false,
         mm_token_expansion_start_len: None,
         require_reasoning: false,
