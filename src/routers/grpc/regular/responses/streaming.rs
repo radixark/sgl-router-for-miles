@@ -17,7 +17,6 @@ use axum::{
     response::Response,
 };
 use bytes::Bytes;
-use crate::data_connector::{ConversationItemStorage, ConversationStorage, ResponseStorage};
 use futures_util::StreamExt;
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
@@ -33,6 +32,7 @@ use super::{
     conversions,
 };
 use crate::{
+    data_connector::{ConversationItemStorage, ConversationStorage, ResponseStorage},
     observability::metrics::{metrics_labels, Metrics},
     protocols::{
         chat::{
@@ -41,8 +41,8 @@ use crate::{
         },
         common::{FunctionCallResponse, ToolCall, Usage, UsageInfo},
         responses::{
-            ResponseContentPart, ResponseOutputItem, ResponseReasoningContent, ResponseStatus,
-            ResponsesRequest, ResponsesResponse, ResponsesUsage,
+            ResponseContentPart, ResponseOutputItem, ResponseReasoningContent, ResponsesRequest,
+            ResponsesResponse, ResponsesUsage,
         },
     },
     routers::{
@@ -198,7 +198,7 @@ async fn process_and_transform_sse_stream(
         }
     }
 
-    // Emit final response.completed event with accumulated usage
+    // Emit the terminal response event with accumulated usage
     let usage_json = accumulator.usage.as_ref().map(|u| {
         let mut usage_obj = json!({
             "input_tokens": u.prompt_tokens,
@@ -217,8 +217,11 @@ async fn process_and_transform_sse_stream(
         usage_obj
     });
 
-    let completed_event = event_emitter.emit_completed(usage_json.as_ref());
-    event_emitter.send_event(&completed_event, &tx)?;
+    let terminal_event = event_emitter.emit_terminal(
+        usage_json.as_ref(),
+        conversions::incomplete_reason(accumulator.finish_reason.as_deref()),
+    );
+    event_emitter.send_event(&terminal_event, &tx)?;
 
     // Finalize and persist accumulated response
     let final_response = accumulator.finalize();
@@ -374,14 +377,6 @@ impl StreamingResponseAccumulator {
         // Add tool calls
         output.extend(self.tool_calls);
 
-        // Determine final status
-        let status = match self.finish_reason.as_deref() {
-            Some("stop") | Some("length") => ResponseStatus::Completed,
-            Some("tool_calls") => ResponseStatus::InProgress,
-            Some("failed") | Some("error") => ResponseStatus::Failed,
-            _ => ResponseStatus::Completed,
-        };
-
         // Convert usage
         let usage = self.usage.as_ref().map(|u| {
             let usage_info = UsageInfo {
@@ -397,13 +392,12 @@ impl StreamingResponseAccumulator {
             ResponsesUsage::Classic(usage_info)
         });
 
-        ResponsesResponse::builder(&self.response_id, &self.model)
+        let response = ResponsesResponse::builder(&self.response_id, &self.model)
             .copy_from_request(&self.original_request)
             .created_at(self.created_at)
-            .status(status)
             .output(output)
-            .maybe_usage(usage)
-            .build()
+            .maybe_usage(usage);
+        conversions::apply_finish_reason(response, self.finish_reason.as_deref()).build()
     }
 }
 
@@ -913,7 +907,7 @@ async fn execute_tool_loop_streaming_internal(
         // Text message events already emitted naturally by process_chunk during stream processing
         // (OpenAI router approach - text only appears on final iteration when no tool calls)
 
-        // Emit final response.completed event
+        // Emit the terminal response event
         let usage_json = accumulated_response.usage.as_ref().map(|u| {
             json!({
                 "input_tokens": u.prompt_tokens,
@@ -921,7 +915,14 @@ async fn execute_tool_loop_streaming_internal(
                 "total_tokens": u.total_tokens
             })
         });
-        let event = emitter.emit_completed(usage_json.as_ref());
+        let finish_reason = accumulated_response
+            .choices
+            .first()
+            .and_then(|choice| choice.finish_reason.as_deref());
+        let event = emitter.emit_terminal(
+            usage_json.as_ref(),
+            conversions::incomplete_reason(finish_reason),
+        );
         emitter.send_event(&event, &tx)?;
 
         break;
@@ -1080,5 +1081,82 @@ impl ChatResponseAccumulator {
             }])
             .maybe_usage(self.usage)
             .build()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::data_connector::{
+        MemoryConversationItemStorage, MemoryConversationStorage, MemoryResponseStorage, ResponseId,
+    };
+
+    #[tokio::test]
+    async fn reports_output_token_limit_in_terminal_event() {
+        let limit_details = json!({"reason": "max_output_tokens"});
+        for (finish_reason, text, status, details) in [
+            ("length", Some("Hello"), "incomplete", &limit_details),
+            ("length", None, "incomplete", &limit_details),
+            ("stop", Some("Hello"), "completed", &Value::Null),
+        ] {
+            let request = ResponsesRequest {
+                max_output_tokens: Some(1),
+                store: Some(true),
+                ..Default::default()
+            };
+            let chunk = json!({
+                "id": "chat-test",
+                "object": "chat.completion.chunk",
+                "created": 1,
+                "model": "test",
+                "choices": [{
+                    "index": 0,
+                    "delta": {"role": "assistant", "content": text},
+                    "finish_reason": finish_reason
+                }]
+            });
+            let body = Body::from(format!("data: {chunk}\n\n"));
+            let storage = Arc::new(MemoryResponseStorage::new());
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            process_and_transform_sse_stream(
+                body,
+                request,
+                storage.clone(),
+                Arc::new(MemoryConversationStorage::new()),
+                Arc::new(MemoryConversationItemStorage::new()),
+                tx,
+            )
+            .await
+            .unwrap();
+
+            let mut final_event = None;
+            while let Some(event) = rx.recv().await {
+                final_event = Some(event.unwrap());
+            }
+            let event = final_event.unwrap();
+            let (name, data) = std::str::from_utf8(&event)
+                .unwrap()
+                .split_once('\n')
+                .unwrap();
+            assert_eq!(name, format!("event: response.{status}"));
+            let data: Value = serde_json::from_str(data.strip_prefix("data: ").unwrap()).unwrap();
+            assert_eq!(data["type"], format!("response.{status}"));
+            assert_eq!(data["response"]["status"], status);
+            let response = &data["response"];
+            assert_eq!(&response["incomplete_details"], details);
+            let stored = storage
+                .get_response(&ResponseId::from("chat-test"))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(stored.raw_response["status"], status);
+            assert_eq!(&stored.raw_response["incomplete_details"], details);
+
+            if let Some(text) = text {
+                assert_eq!(response["output"][0]["content"][0]["text"], text);
+            } else {
+                assert_eq!(response["output"], json!([]));
+            }
+        }
     }
 }
