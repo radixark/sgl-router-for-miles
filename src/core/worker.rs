@@ -952,6 +952,15 @@ impl Worker for BasicWorker {
     }
 }
 
+pub(crate) fn set_routed_dp_rank(
+    body: &mut serde_json::Map<String, serde_json::Value>,
+    rank: usize,
+) {
+    // The selected worker owns the rank. Older SGLang versions also read the legacy key.
+    body.remove("data_parallel_rank");
+    body.insert("routed_dp_rank".to_owned(), rank.into());
+}
+
 /// A DP-aware worker that handles data-parallel routing
 #[derive(Debug, Clone)]
 pub struct DPAwareWorker {
@@ -1067,10 +1076,7 @@ impl Worker for DPAwareWorker {
 
     async fn prepare_request(&self, mut req: serde_json::Value) -> WorkerResult<serde_json::Value> {
         if let Some(map) = req.as_object_mut() {
-            map.insert(
-                "data_parallel_rank".to_string(),
-                serde_json::json!(self.dp_rank),
-            );
+            set_routed_dp_rank(map, self.dp_rank);
             Ok(req)
         } else {
             Err(WorkerError::InvalidConfiguration {
@@ -1722,14 +1728,17 @@ mod tests {
 
         let original_req = serde_json::json!({
             "prompt": "Hello",
-            "max_tokens": 100
+            "max_tokens": 100,
+            "data_parallel_rank": 0,
+            "routed_dp_rank": 1
         });
 
         let prepared_req = dp_worker.prepare_request(original_req).await.unwrap();
 
         assert_eq!(prepared_req["prompt"], "Hello");
         assert_eq!(prepared_req["max_tokens"], 100);
-        assert_eq!(prepared_req["data_parallel_rank"], 3);
+        assert_eq!(prepared_req["routed_dp_rank"], 3);
+        assert!(prepared_req.get("data_parallel_rank").is_none());
     }
 
     #[tokio::test]
