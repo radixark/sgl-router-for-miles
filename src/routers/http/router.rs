@@ -16,8 +16,8 @@ use crate::{
     app_context::AppContext,
     config::types::RetryConfig,
     core::{
-        is_retryable_status, AttachedBody, ConnectionMode, RetryExecutor, Worker, WorkerLoadGuard,
-        WorkerRegistry, WorkerType, UNKNOWN_MODEL_ID,
+        is_retryable_status, worker::set_routed_dp_rank, AttachedBody, ConnectionMode,
+        RetryExecutor, Worker, WorkerLoadGuard, WorkerRegistry, WorkerType, UNKNOWN_MODEL_ID,
     },
     observability::{
         events::{self, Event},
@@ -515,9 +515,6 @@ impl Router {
         let worker = self.worker_registry.get_by_url(worker_url);
         let api_key = worker.as_ref().and_then(|w| w.api_key().clone());
 
-        // Static key string to avoid per-request allocations
-        const DP_RANK_KEY: &str = "data_parallel_rank";
-
         let mut request_builder = if self.dp_aware {
             let (worker_url_prefix, dp_rank) = match Self::extract_dp_rank(worker_url) {
                 Ok(tup) => tup,
@@ -541,8 +538,7 @@ impl Router {
             };
 
             if let Some(map) = json_val.as_object_mut() {
-                // Use static key string to avoid allocation
-                map.insert(DP_RANK_KEY.to_string(), serde_json::json!(dp_rank));
+                set_routed_dp_rank(map, dp_rank);
                 // Only serialize if debug logging is enabled to avoid CPU overhead
                 if tracing::enabled!(tracing::Level::DEBUG) {
                     debug!(
@@ -553,7 +549,7 @@ impl Router {
             } else {
                 return error::bad_request(
                     "dp_rank_insertion_failed",
-                    "Failed to insert the data_parallel_rank field into the request body",
+                    "Failed to insert the routed_dp_rank field into the request body",
                 );
             }
 
@@ -898,6 +894,34 @@ mod tests {
         let workers = router.worker_registry.get_all();
         workers[0].set_healthy(false);
         router
+    }
+
+    #[tokio::test]
+    async fn test_dp_aware_generate_forwards_selected_rank() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let app = axum::Router::new().route(
+            "/generate",
+            axum::routing::post(|body: Json<serde_json::Value>| async move { body }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let router = Router {
+            dp_aware: true,
+            worker_registry: Arc::new(WorkerRegistry::new()),
+            ..create_test_regular_router()
+        };
+        let worker = crate::core::DPAwareWorkerBuilder::new(url, 1, 2).build();
+        router.worker_registry.register(Arc::new(worker));
+        let req = serde_json::from_value(serde_json::json!({"input_ids": [42]})).unwrap();
+        let response = router.route_generate(None, &req, None).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        server.abort();
+
+        let forwarded: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(forwarded["routed_dp_rank"], 1);
+        assert!(forwarded.get("data_parallel_rank").is_none());
     }
 
     #[test]
