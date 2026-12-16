@@ -282,6 +282,7 @@ pub enum ResponseStatus {
     Queued,
     InProgress,
     Completed,
+    Incomplete,
     Failed,
     Cancelled,
 }

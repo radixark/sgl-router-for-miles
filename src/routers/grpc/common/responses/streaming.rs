@@ -5,12 +5,12 @@ use std::collections::HashMap;
 use axum::{body::Body, http::StatusCode, response::Response};
 use bytes::Bytes;
 use serde_json::json;
-use crate::mcp;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use uuid::Uuid;
 
 use crate::{
+    mcp,
     protocols::{
         chat::ChatCompletionStreamResponse,
         common::{Usage, UsageInfo},
@@ -263,6 +263,14 @@ impl ResponseStreamEventEmitter {
     }
 
     pub fn emit_completed(&mut self, usage: Option<&serde_json::Value>) -> serde_json::Value {
+        self.emit_terminal(usage, None)
+    }
+
+    pub fn emit_terminal(
+        &mut self,
+        usage: Option<&serde_json::Value>,
+        incomplete_reason: Option<&str>,
+    ) -> serde_json::Value {
         // Build output array from tracked items
         let output: Vec<serde_json::Value> = self
             .output_items
@@ -277,7 +285,9 @@ impl ResponseStreamEventEmitter {
             .collect();
 
         // If no items were tracked (legacy path), fall back to generic message
-        let output = if output.is_empty() {
+        let output = if output.is_empty()
+            && (incomplete_reason.is_none() || !self.accumulated_text.is_empty())
+        {
             vec![json!({
                 "id": self.message_id.clone(),
                 "type": "message",
@@ -300,6 +310,14 @@ impl ResponseStreamEventEmitter {
             "model": self.model,
             "output": output
         });
+
+        let event_type = if let Some(reason) = incomplete_reason {
+            response_obj["status"] = json!("incomplete");
+            response_obj["incomplete_details"] = json!({ "reason": reason });
+            "response.incomplete"
+        } else {
+            ResponseEvent::COMPLETED
+        };
 
         // Add usage if provided
         if let Some(usage_val) = usage {
@@ -340,7 +358,7 @@ impl ResponseStreamEventEmitter {
         }
 
         json!({
-            "type": ResponseEvent::COMPLETED,
+            "type": event_type,
             "sequence_number": self.next_sequence(),
             "response": response_obj
         })
@@ -722,8 +740,12 @@ impl ResponseStreamEventEmitter {
             // Check for finish_reason to emit completion events
             if let Some(reason) = &choice.finish_reason {
                 if reason == "stop" || reason == "length" {
-                    let output_index = self.current_message_output_index.unwrap();
-                    let item_id = self.current_item_id.clone().unwrap(); // Clone to avoid borrow checker issues
+                    let (Some(output_index), Some(item_id)) = (
+                        self.current_message_output_index,
+                        self.current_item_id.clone(),
+                    ) else {
+                        return Ok(());
+                    };
                     let content_index = 0;
 
                     // Emit closing events
