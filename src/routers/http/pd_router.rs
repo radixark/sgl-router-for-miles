@@ -681,12 +681,14 @@ impl PDRouter {
         }
 
         // Build both requests
+        let prefill_api_key = prefill.api_key().as_deref().or(self.api_key.as_deref());
         let prefill_request = self.build_post_with_headers(
             &self.client,
             prefill.url(),
             context.route,
             &json_request,
             headers,
+            prefill_api_key,
             false,
         );
         // The prefill body is serialized above, so only its rank needs changing for decode.
@@ -699,12 +701,14 @@ impl PDRouter {
                 }
             }
         }
+        let decode_api_key = decode.api_key().as_deref().or(self.api_key.as_deref());
         let decode_request = self.build_post_with_headers(
             &self.client,
             decode.url(),
             context.route,
             &json_request,
             headers,
+            decode_api_key,
             false,
         );
 
@@ -734,7 +738,7 @@ impl PDRouter {
             self.process_prefill_response(
                 prefill_result,
                 prefill.url(),
-                context.needs_prefill_json_merge(),
+                !context.is_stream,
             )
             .await
         };
@@ -837,12 +841,17 @@ impl PDRouter {
                     )
                 } else {
                     // Non-streaming response
-                    if context.needs_prefill_json_merge() {
+                    let has_prefill_weight_versions = prefill_body.as_ref().is_some_and(|body| {
+                        body.windows(b"prefill_weight_versions".len())
+                            .any(|w| w == b"prefill_weight_versions")
+                    });
+                    if context.needs_prefill_json_merge() || has_prefill_weight_versions {
                         self.process_non_streaming_response(
                             res,
                             status,
                             context.return_logprob,
                             context.return_routed_experts,
+                            has_prefill_weight_versions,
                             prefill_body,
                         )
                         .await
@@ -1091,6 +1100,7 @@ impl PDRouter {
         status: StatusCode,
         return_logprob: bool,
         return_routed_experts: bool,
+        merge_prefill_weight_versions: bool,
         prefill_body: Option<bytes::Bytes>,
     ) -> Response {
         let response = res.bytes().await;
@@ -1102,7 +1112,7 @@ impl PDRouter {
             }
         };
 
-        if !return_logprob && !return_routed_experts {
+        if !return_logprob && !return_routed_experts && !merge_prefill_weight_versions {
             return (status, decode_body).into_response();
         }
 
@@ -1110,7 +1120,7 @@ impl PDRouter {
             return (status, decode_body).into_response();
         };
 
-        // Merge logprobs from prefill and decode
+        // Merge logprobs, routed experts, and prefill weight versions from prefill and decode
         let (Ok(prefill_json), Ok(mut decode_json)) = (
             serde_json::from_slice::<Value>(&prefill_body),
             serde_json::from_slice::<Value>(&decode_body),
@@ -1124,6 +1134,7 @@ impl PDRouter {
             &mut decode_json,
             return_logprob,
             return_routed_experts,
+            merge_prefill_weight_versions,
         );
 
         // Return merged response
@@ -1257,19 +1268,29 @@ impl PDRouter {
         route: &'static str,
         json_request: &Value,
         headers: Option<&HeaderMap>,
+        worker_api_key: Option<&str>,
         connection_close: bool,
     ) -> reqwest::RequestBuilder {
         let mut request = client.post(api_path(url, route)).json(json_request);
         if connection_close {
             request = request.header("Connection", "close");
         }
+        let mut has_authorization = false;
         if let Some(headers) = headers {
             for (name, value) in headers.iter() {
                 if header_utils::should_forward_request_header(name.as_str()) {
                     if let Ok(val) = value.to_str() {
+                        if name.as_str().eq_ignore_ascii_case("authorization") {
+                            has_authorization = true;
+                        }
                         request = request.header(name, val);
                     }
                 }
+            }
+        }
+        if !has_authorization {
+            if let Some(api_key) = worker_api_key {
+                request = request.bearer_auth(api_key);
             }
         }
         request
@@ -1373,11 +1394,73 @@ impl PDRouter {
         false
     }
 
+    fn merge_prefill_weight_versions_in_json(prefill_obj: &Value, decode_obj: &mut Value) -> bool {
+        let Some(prefill_spans) = prefill_obj
+            .get("prefill_weight_versions")
+            .and_then(Value::as_array)
+        else {
+            return false;
+        };
+        let Some(decode_map) = decode_obj.as_object_mut() else {
+            return false;
+        };
+        let decode_spans = decode_map
+            .get("prefill_weight_versions")
+            .and_then(Value::as_array)
+            .filter(|arr| !arr.is_empty());
+
+        let merged = match decode_spans {
+            None => Value::Array(prefill_spans.clone()),
+            Some(decode_arr) => {
+                // When decode radix cache served [0, split), keep decode's spans for
+                // the prefix it owned and splice prefill's spans for [split, prompt_len).
+                let split = decode_arr
+                    .last()
+                    .and_then(|s| s.get("end"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let mut combined: Vec<Value> = decode_arr.clone();
+                for span in prefill_spans {
+                    let Some(end) = span.get("end").and_then(Value::as_u64) else {
+                        continue;
+                    };
+                    if end <= split {
+                        continue;
+                    }
+                    let start = span
+                        .get("start")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0)
+                        .max(split);
+                    let version = span.get("version").and_then(Value::as_str);
+                    let can_coalesce = combined.last().is_some_and(|prev| {
+                        prev.get("version").and_then(Value::as_str) == version
+                            && prev.get("end").and_then(Value::as_u64) == Some(start)
+                    });
+                    if can_coalesce {
+                        if let Some(prev_obj) = combined.last_mut().and_then(Value::as_object_mut) {
+                            prev_obj.insert("end".to_string(), Value::from(end));
+                        }
+                    } else if let Some(mut span_obj) = span.as_object().cloned() {
+                        span_obj.insert("start".to_string(), Value::from(start));
+                        span_obj.insert("end".to_string(), Value::from(end));
+                        combined.push(Value::Object(span_obj));
+                    }
+                }
+                Value::Array(combined)
+            }
+        };
+
+        decode_map.insert("prefill_weight_versions".to_string(), merged);
+        true
+    }
+
     fn merge_prefill_json(
         prefill_json: &Value,
         decode_json: &mut Value,
         merge_logprobs: bool,
         merge_routed_experts: bool,
+        merge_prefill_weight_versions: bool,
     ) {
         if merge_logprobs {
             Self::merge_logprobs_in_json(prefill_json, decode_json);
@@ -1395,6 +1478,21 @@ impl PDRouter {
                 (prefill_json.get("sglext"), decode_json.get_mut("sglext"))
             {
                 Self::merge_routed_experts_in_json(prefill_sglext, decode_sglext);
+            }
+        }
+
+        if merge_prefill_weight_versions {
+            if let (Some(prefill_meta), Some(decode_meta)) = (
+                prefill_json.get("meta_info"),
+                decode_json.get_mut("meta_info"),
+            ) {
+                Self::merge_prefill_weight_versions_in_json(prefill_meta, decode_meta);
+            }
+
+            if let (Some(prefill_sglext), Some(decode_sglext)) =
+                (prefill_json.get("sglext"), decode_json.get_mut("sglext"))
+            {
+                Self::merge_prefill_weight_versions_in_json(prefill_sglext, decode_sglext);
             }
         }
     }
@@ -2131,5 +2229,52 @@ mod tests {
         let mut expected = prefill.clone();
         expected.extend_from_slice(&decode[prefill.len()..]);
         assert_eq!(BASE64_STANDARD.decode(merged).unwrap(), expected);
+    }
+
+    #[test]
+    fn test_merge_prefill_weight_versions_copies_from_prefill() {
+        let prefill = json!({
+            "meta_info": {
+                "prefill_weight_versions": [
+                    {"version": "0", "start": 0, "end": 12},
+                    {"version": "1", "start": 12, "end": 20}
+                ]
+            }
+        });
+        let mut decode = json!({"meta_info": {"weight_version": "1"}});
+        PDRouter::merge_prefill_json(&prefill, &mut decode, false, false, true);
+        assert_eq!(
+            decode["meta_info"]["prefill_weight_versions"],
+            prefill["meta_info"]["prefill_weight_versions"]
+        );
+    }
+
+    #[test]
+    fn test_merge_prefill_weight_versions_splices_decode_radix_prefix() {
+        let prefill = json!({
+            "meta_info": {
+                "prefill_weight_versions": [
+                    {"version": "1", "start": 0, "end": 16},
+                    {"version": "2", "start": 16, "end": 24}
+                ]
+            }
+        });
+        let mut decode = json!({
+            "meta_info": {
+                "prefill_weight_versions": [
+                    {"version": "0", "start": 0, "end": 8},
+                    {"version": "1", "start": 8, "end": 12}
+                ]
+            }
+        });
+        PDRouter::merge_prefill_json(&prefill, &mut decode, false, false, true);
+        assert_eq!(
+            decode["meta_info"]["prefill_weight_versions"],
+            json!([
+                {"version": "0", "start": 0, "end": 8},
+                {"version": "1", "start": 8, "end": 16},
+                {"version": "2", "start": 16, "end": 24}
+            ])
+        );
     }
 }
