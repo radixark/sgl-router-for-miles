@@ -132,6 +132,11 @@ pub struct GenerateRequest {
     #[serde(default)]
     pub routed_experts_start_len: i32,
 
+    /// Session whose held routed experts the server forces on the tokens below
+    /// routed_experts_start_len, so a re-prefill routes them as their decode did
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub routed_experts_session_key: Option<String>,
+
     /// Return indexer topk indices (DSA/NSA models)
     #[serde(default)]
     pub return_indexer_topk: bool,
