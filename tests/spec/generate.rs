@@ -6,6 +6,7 @@ fn test_generate_extension_fields_roundtrip() {
     let json_with_extensions = json!({
         "text": "Hello world",
         "lora_backfill_paths": {"adapter@1": "/shared/adapter"},
+        "input_logprob_temperature": 0.7,
         "return_hidden_states": true,
         "return_routed_experts": true,
         "sampling_logprobs_mode": "support",
@@ -30,6 +31,7 @@ fn test_generate_extension_fields_roundtrip() {
 
     let req: GenerateRequest =
         serde_json::from_value(json_with_extensions).expect("should deserialize");
+    assert_eq!(req.input_logprob_temperature, Some(0.7));
     assert!(req.return_hidden_states);
     assert!(req.return_routed_experts);
     assert_eq!(req.sampling_logprobs_mode.as_deref(), Some("support"));
@@ -55,6 +57,7 @@ fn test_generate_extension_fields_roundtrip() {
         serialized["lora_backfill_paths"],
         json!({"adapter@1": "/shared/adapter"})
     );
+    assert_eq!(serialized["input_logprob_temperature"], 0.7);
     assert_eq!(serialized["return_hidden_states"], true);
     assert_eq!(serialized["return_routed_experts"], true);
     assert_eq!(serialized["sampling_logprobs_mode"], "support");
@@ -84,6 +87,7 @@ fn test_generate_extension_fields_defaults() {
     });
 
     let req: GenerateRequest = serde_json::from_value(json_minimal).expect("should deserialize");
+    assert!(req.input_logprob_temperature.is_none());
     assert!(!req.return_hidden_states);
     assert!(!req.return_routed_experts);
     assert!(req.sampling_logprobs_mode.is_none());
@@ -123,6 +127,7 @@ fn test_generate_optional_fields_omitted_when_none() {
         "max_dynamic_patch",
         "min_dynamic_patch",
         "lora_backfill_paths",
+        "input_logprob_temperature",
         "sampling_logprobs_mode",
         "return_flat_raw_output_top_logprobs",
         "return_flat_raw_top_logprobs_b64",
