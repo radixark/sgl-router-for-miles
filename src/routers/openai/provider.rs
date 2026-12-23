@@ -31,6 +31,7 @@ const SGLANG_FIELDS: &[&str] = &[
     "return_hidden_states",
     "return_routed_experts",
     "routed_experts_start_len",
+    "routed_experts_session_key",
     "return_cached_tokens_details",
     "return_prompt_token_ids",
     "mm_token_expansion_start_len",
@@ -269,5 +270,29 @@ impl ProviderRegistry {
 
     pub fn default_provider_arc(&self) -> Arc<dyn Provider> {
         Arc::clone(&self.default_provider)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn held_routes_are_private_to_sglang_workers() {
+        let mut payload = serde_json::json!({
+            "model": "example",
+            "routed_experts_session_key": "session-a",
+            "routed_experts_start_len": 32,
+            "return_routed_experts": true,
+        });
+        let original = payload.clone();
+        SGLangProvider
+            .transform_request(&mut payload, Endpoint::Chat)
+            .unwrap();
+        assert_eq!(payload, original);
+        OpenAIProvider
+            .transform_request(&mut payload, Endpoint::Chat)
+            .unwrap();
+        assert_eq!(payload, serde_json::json!({"model": "example"}));
     }
 }

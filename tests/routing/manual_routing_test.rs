@@ -79,46 +79,37 @@ mod manual_routing_tests {
         ctx.shutdown().await;
     }
 
-    /// Test random fallback when no routing key header is provided
+    /// A forcing key identifies stored routes. Only the header establishes worker affinity.
     #[tokio::test]
     async fn test_manual_routing_without_header() {
-        let config = TestRouterConfig::manual(3701);
-
-        let ctx =
-            AppTestContext::new_with_config(config, TestWorkerConfig::healthy_workers(19702, 2))
-                .await;
-
-        let app = ctx.create_app().await;
-        let mut success_count = 0;
-
-        // Send requests without routing key - should fall back to random selection
-        for i in 0..20 {
-            let payload = json!({
-                "text": format!("Request without key {}", i),
-                "stream": false
-            });
-
-            let req = Request::builder()
-                .method("POST")
-                .uri("/generate")
-                .header(CONTENT_TYPE, "application/json")
-                // No ROUTING_KEY_HEADER
-                .body(Body::from(serde_json::to_string(&payload).unwrap()))
-                .unwrap();
-
-            let resp = app.clone().oneshot(req).await.unwrap();
-            if resp.status() == StatusCode::OK {
-                success_count += 1;
+        for (allow_missing, expected) in [(false, StatusCode::BAD_REQUEST), (true, StatusCode::OK)]
+        {
+            let mut config = TestRouterConfig::manual(3701);
+            if allow_missing {
+                config.allow_requests_without_routing_key = true;
             }
+            let ctx = AppTestContext::new_with_config(
+                config,
+                TestWorkerConfig::healthy_workers(19702, 2),
+            )
+            .await;
+            let app = ctx.create_app().await;
+
+            for payload in [
+                json!({"text": "ordinary request"}),
+                json!({"text": "keyed request", "routed_experts_session_key": "session-a"}),
+            ] {
+                let req = Request::builder()
+                    .method("POST")
+                    .uri("/generate")
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap();
+                let resp = app.clone().oneshot(req).await.unwrap();
+                assert_eq!(resp.status(), expected);
+            }
+            ctx.shutdown().await;
         }
-
-        // All requests should succeed via random fallback
-        assert_eq!(
-            success_count, 20,
-            "All requests should succeed with random fallback when no routing key provided"
-        );
-
-        ctx.shutdown().await;
     }
 
     /// Test that same routing key consistently routes to same worker

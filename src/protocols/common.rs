@@ -34,6 +34,12 @@ pub trait GenerationRequest: Send + Sync {
     /// Get the model name if specified
     fn get_model(&self) -> Option<&str>;
 
+    /// A worker may already have committed the held routes before its reply was lost.
+    /// Replaying that generation on another worker can fork the same session key.
+    fn has_routed_experts_session_key(&self) -> bool {
+        false
+    }
+
     /// Extract text content for routing decisions
     fn extract_text_for_routing(&self) -> String;
 }
