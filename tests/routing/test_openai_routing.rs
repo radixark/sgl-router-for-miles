@@ -871,6 +871,34 @@ async fn test_openai_router_chat_streaming_with_mock() {
     assert!(text.contains("[DONE]"));
 }
 
+#[tokio::test]
+async fn test_openai_sglang_passthrough_preserves_one_generation_per_key() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move |Json(payload): Json<serde_json::Value>| {
+            tx.send(payload).unwrap();
+            async { StatusCode::BAD_GATEWAY }
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let ctx = crate::common::test_app::create_test_app_context().await;
+    crate::common::test_app::register_external_worker(&ctx, &url, None);
+    let router = OpenAIRouter::new(&ctx).await.unwrap();
+    let mut req = create_minimal_chat_request();
+    req.routed_experts_session_key = Some("session-a".to_string());
+    let response = router.route_chat(None, &req, None).await;
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(
+        rx.try_recv().unwrap()["routed_experts_session_key"],
+        "session-a"
+    );
+    assert!(rx.try_recv().is_err());
+    server.abort();
+}
+
 /// Test circuit breaker functionality
 #[tokio::test]
 async fn test_openai_router_circuit_breaker() {

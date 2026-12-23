@@ -5,6 +5,7 @@ use std::{
     time::Instant,
 };
 
+use crate::data_connector::{ConversationId, ListParams, ResponseId, SortOrder};
 use axum::{
     body::Body,
     extract::Request,
@@ -12,7 +13,6 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use crate::data_connector::{ConversationId, ListParams, ResponseId, SortOrder};
 use futures_util::{future::join_all, StreamExt};
 use serde_json::{json, to_value, Value};
 use tokio::sync::mpsc;
@@ -535,6 +535,10 @@ impl crate::routers::RouterTrait for OpenAIRouter {
             return error_responses::bad_request(format!("Provider transform error: {}", e));
         }
 
+        // Only SGLang passthrough retains this key. Other providers strip it
+        // before dispatch and keep their normal retry policy.
+        let allow_retry = payload.get("routed_experts_session_key").is_none();
+
         let mut ctx = RequestContext::for_chat(
             Arc::new(body.clone()),
             headers.cloned(),
@@ -658,7 +662,7 @@ impl crate::routers::RouterTrait for OpenAIRouter {
                     }
                 }
             },
-            |res, _attempt| is_retryable_status(res.status()),
+            |res, _attempt| allow_retry && is_retryable_status(res.status()),
             |delay, attempt| {
                 Metrics::record_worker_retry(
                     metrics_labels::BACKEND_EXTERNAL,
