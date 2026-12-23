@@ -57,6 +57,82 @@ mod round_robin_tests {
         ctx.shutdown().await;
     }
 
+    #[tokio::test]
+    async fn test_held_routes_are_forwarded_once_even_on_bad_gateway() {
+        use std::sync::Arc;
+
+        use axum::{routing::post, Json, Router};
+        use smg::core::BasicWorkerBuilder;
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let worker = Router::new().fallback(post(move |Json(body): Json<serde_json::Value>| {
+            let tx = tx.clone();
+            async move {
+                tx.send(body).unwrap();
+                StatusCode::BAD_GATEWAY
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move { axum::serve(listener, worker).await.unwrap() });
+        let config = TestRouterConfig::round_robin_with_retry(
+            0,
+            RetryConfig {
+                max_retries: 2,
+                initial_backoff_ms: 1,
+                max_backoff_ms: 1,
+                ..Default::default()
+            },
+        );
+        let ctx = AppTestContext::new_with_config(config, vec![]).await;
+        ctx.app_context
+            .worker_registry
+            .register(Arc::new(BasicWorkerBuilder::new(url).build()));
+        let app = ctx.create_app().await;
+
+        for (route, mut body) in [
+            ("/generate", json!({"text":"hello"})),
+            (
+                "/v1/chat/completions",
+                json!({"model":"mock-model","messages":[{"role":"user","content":"hello"}]}),
+            ),
+            (
+                "/v1/completions",
+                json!({"model":"mock-model","prompt":"hello"}),
+            ),
+        ] {
+            body["routed_experts_session_key"] = json!("session-a");
+            body["routed_experts_start_len"] = json!(0);
+            let req = Request::builder()
+                .method("POST")
+                .uri(route)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let response = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_GATEWAY, "{route}");
+            let forwarded = rx.try_recv().unwrap();
+            assert_eq!(forwarded["routed_experts_session_key"], "session-a");
+            assert_eq!(forwarded["routed_experts_start_len"], 0);
+            assert!(rx.try_recv().is_err(), "retried {route}");
+        }
+
+        // Ordinary requests still follow the configured retry budget.
+        let req = Request::builder()
+            .method("POST")
+            .uri("/generate")
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"text":"hello"}"#))
+            .unwrap();
+        assert_eq!(
+            app.oneshot(req).await.unwrap().status(),
+            StatusCode::BAD_GATEWAY
+        );
+        assert_eq!(rx.len(), 2);
+        ctx.shutdown().await;
+        task.abort();
+    }
+
     /// Test round robin with one worker failing
     #[tokio::test]
     async fn test_round_robin_with_failing_worker() {

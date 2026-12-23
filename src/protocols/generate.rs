@@ -291,6 +291,10 @@ fn validate_generate_request(req: &GenerateRequest) -> Result<(), validator::Val
 }
 
 impl GenerationRequest for GenerateRequest {
+    fn has_routed_experts_session_key(&self) -> bool {
+        self.routed_experts_session_key.is_some()
+    }
+
     fn is_stream(&self) -> bool {
         self.stream
     }

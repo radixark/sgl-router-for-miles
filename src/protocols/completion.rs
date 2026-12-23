@@ -156,6 +156,12 @@ pub struct CompletionRequest {
 }
 
 impl GenerationRequest for CompletionRequest {
+    fn has_routed_experts_session_key(&self) -> bool {
+        self.other
+            .get("routed_experts_session_key")
+            .is_some_and(|key| !key.is_null())
+    }
+
     fn is_stream(&self) -> bool {
         self.stream
     }

@@ -756,6 +756,10 @@ impl Normalizable for ChatCompletionRequest {
 // ============================================================================
 
 impl GenerationRequest for ChatCompletionRequest {
+    fn has_routed_experts_session_key(&self) -> bool {
+        self.routed_experts_session_key.is_some()
+    }
+
     fn is_stream(&self) -> bool {
         self.stream
     }

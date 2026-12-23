@@ -875,11 +875,12 @@ async fn test_openai_router_chat_streaming_with_mock() {
 #[tokio::test]
 async fn test_openai_router_circuit_breaker() {
     let ctx = crate::common::test_app::create_test_app_context().await;
-    crate::common::test_app::register_external_worker(
-        &ctx,
-        "http://invalid-url-that-will-fail",
-        None,
-    );
+    // A local upstream error is independent of the host's DNS and HTTP proxy.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new().fallback(post(|| async { StatusCode::INTERNAL_SERVER_ERROR }));
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    crate::common::test_app::register_external_worker(&ctx, &url, None);
     let router = OpenAIRouter::new(&ctx).await.unwrap();
 
     let chat_request = create_minimal_chat_request();
@@ -893,6 +894,7 @@ async fn test_openai_router_circuit_breaker() {
                 || response.status() == StatusCode::SERVICE_UNAVAILABLE
         );
     }
+    server.abort();
 }
 
 /// Test that /v1/models returns models from registered workers' ModelCards
