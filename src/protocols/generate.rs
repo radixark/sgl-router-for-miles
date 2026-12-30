@@ -74,6 +74,11 @@ pub struct GenerateRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub token_ids_logprob: Option<Vec<u32>>,
 
+    /// If return logprobs, the temperature that divides the logits before the
+    /// input (prompt) logprobs are computed. SGLang echoes it in meta_info.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_logprob_temperature: Option<f64>,
+
     /// Whether to detokenize tokens in text in the returned logprobs.
     #[serde(default)]
     pub return_text_in_logprobs: bool,
