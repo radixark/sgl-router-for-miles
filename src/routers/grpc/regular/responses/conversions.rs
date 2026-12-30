@@ -9,6 +9,7 @@
 
 use crate::{
     protocols::{
+        builders::ResponsesResponseBuilder,
         chat::{ChatCompletionRequest, ChatCompletionResponse, ChatMessage, MessageContent},
         common::{
             FunctionCallResponse, JsonSchemaFormat, ResponseFormat, StreamOptions, ToolCall,
@@ -263,13 +264,38 @@ fn map_text_to_response_format(text: &Option<TextConfig>) -> Option<ResponseForm
     }
 }
 
+pub(super) fn incomplete_reason(finish_reason: Option<&str>) -> Option<&'static str> {
+    match finish_reason {
+        Some("length") => Some("max_output_tokens"),
+        _ => None,
+    }
+}
+
+pub(super) fn apply_finish_reason(
+    response: ResponsesResponseBuilder,
+    finish_reason: Option<&str>,
+) -> ResponsesResponseBuilder {
+    if let Some(reason) = incomplete_reason(finish_reason) {
+        return response
+            .status(ResponseStatus::Incomplete)
+            .incomplete_details(serde_json::json!({ "reason": reason }));
+    }
+
+    let status = match finish_reason {
+        Some("tool_calls") => ResponseStatus::InProgress,
+        Some("failed") | Some("error") => ResponseStatus::Failed,
+        _ => ResponseStatus::Completed,
+    };
+    response.status(status)
+}
+
 /// Convert a ChatCompletionResponse to ResponsesResponse
 ///
 /// # Conversion Logic
 /// - `id` → `response_id_override` if provided, otherwise `chat_resp.id`
 /// - `model` → `model` (pass through)
 /// - `choices[0].message` → `output` array (convert to ResponseOutputItem::Message)
-/// - `choices[0].finish_reason` → determines `status` (stop/length → Completed)
+/// - `choices[0].finish_reason` → determines `status` (length → Incomplete)
 /// - `created` timestamp → `created_at`
 pub(crate) fn chat_to_responses(
     chat_resp: &ChatCompletionResponse,
@@ -329,14 +355,6 @@ pub(crate) fn chat_to_responses(
         }
     }
 
-    // Determine response status based on finish_reason
-    let status = match choice.finish_reason.as_deref() {
-        Some("stop") | Some("length") => ResponseStatus::Completed,
-        Some("tool_calls") => ResponseStatus::InProgress, // Waiting for tool execution
-        Some("failed") | Some("error") => ResponseStatus::Failed,
-        _ => ResponseStatus::Completed, // Default to completed
-    };
-
     // Convert usage from Usage to UsageInfo, then wrap in ResponsesUsage
     let usage = chat_resp.usage.as_ref().map(|u| {
         let usage_info = UsageInfo {
@@ -354,19 +372,52 @@ pub(crate) fn chat_to_responses(
 
     // Generate response
     let response_id = response_id_override.unwrap_or_else(|| chat_resp.id.clone());
-    Ok(ResponsesResponse::builder(&response_id, &chat_resp.model)
+    let response = ResponsesResponse::builder(&response_id, &chat_resp.model)
         .copy_from_request(original_req)
         .created_at(chat_resp.created as i64)
-        .status(status)
         .output(output)
         .maybe_text(original_req.text.clone())
-        .maybe_usage(usage)
-        .build())
+        .maybe_usage(usage);
+    Ok(apply_finish_reason(response, choice.finish_reason.as_deref()).build())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reports_output_token_limit() {
+        let request = ResponsesRequest {
+            max_output_tokens: Some(1),
+            ..Default::default()
+        };
+        for (finish_reason, status, details) in [
+            (
+                "length",
+                "incomplete",
+                serde_json::json!({"reason": "max_output_tokens"}),
+            ),
+            ("stop", "completed", serde_json::Value::Null),
+        ] {
+            let chat_response = serde_json::from_value(serde_json::json!({
+                "id": "chat-test",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "test",
+                "choices": [{
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "Hello"},
+                    "finish_reason": finish_reason
+                }]
+            }))
+            .unwrap();
+            let response = chat_to_responses(&chat_response, &request, None).unwrap();
+            let json = serde_json::to_value(response).unwrap();
+            assert_eq!(json["status"], status);
+            assert_eq!(json["incomplete_details"], details);
+            assert_eq!(json["output"][0]["content"][0]["text"], "Hello");
+        }
+    }
 
     #[test]
     fn test_text_input_conversion() {
