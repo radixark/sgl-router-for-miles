@@ -610,8 +610,11 @@ mod tests {
         map2.insert(SKey::new("key2".to_string()), 20, "actor2".to_string());
         map2.insert(SKey::new("key3".to_string()), 3, "actor2".to_string());
 
-        // Wait a bit to ensure map2 has newer timestamps
-        thread::sleep(Duration::from_millis(1));
+        // Two inserts can share a clock tick. Sleeping after both writes
+        // cannot change their order, so make the intended conflict explicit.
+        let key = SKey::new("key2".to_string());
+        map1.inner.get_mut(&key).unwrap().timestamp = 1;
+        map2.inner.get_mut(&key).unwrap().timestamp = 2;
         map1.merge(&map2);
 
         assert_eq!(map1.get(&SKey::new("key1".to_string())), Some(&1));

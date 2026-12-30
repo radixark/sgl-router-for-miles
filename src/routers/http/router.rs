@@ -233,6 +233,7 @@ impl Router {
             bool_to_static_str(is_stream),
         );
 
+        let allow_retry = !typed_req.has_routed_experts_session_key();
         let response = RetryExecutor::execute_response_with_retry(
             &self.retry_config,
             // operation per attempt
@@ -251,7 +252,7 @@ impl Router {
                 res
             },
             // should_retry predicate
-            |res, _attempt| is_retryable_status(res.status()),
+            |res, _attempt| allow_retry && is_retryable_status(res.status()),
             // on_backoff hook
             |delay, attempt| {
                 // Layer 3 worker metrics

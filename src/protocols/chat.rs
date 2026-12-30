@@ -400,6 +400,10 @@ pub struct ChatCompletionRequest {
     #[serde(default)]
     pub routed_experts_start_len: i32,
 
+    /// Session key for routed-experts forcing (SGLang extension)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub routed_experts_session_key: Option<String>,
+
     /// Return cached token details in response (SGLang extension)
     #[serde(default)]
     pub return_cached_tokens_details: bool,
@@ -752,6 +756,10 @@ impl Normalizable for ChatCompletionRequest {
 // ============================================================================
 
 impl GenerationRequest for ChatCompletionRequest {
+    fn has_routed_experts_session_key(&self) -> bool {
+        self.routed_experts_session_key.is_some()
+    }
+
     fn is_stream(&self) -> bool {
         self.stream
     }
